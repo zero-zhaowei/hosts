@@ -1,0 +1,148 @@
+#!/usr/bin/expect -f
+
+proc usage {} {
+  puts {用法: board_test_via_telnet.exp --host <ip> [--user root] [--pass ""] --nfs-src <host:path> --mount-point <path> --workdir <path> [--test-cmd ./test] [--timeout <sec>]}
+}
+
+array set opt {
+  host ""
+  user "root"
+  pass ""
+  nfs_src ""
+  mount_point "/mnt/nfs"
+  workdir ""
+  test_cmd "./test"
+  timeout "900"
+}
+
+set i 0
+while {$i < $argc} {
+  set a [lindex $argv $i]
+  switch -- $a {
+    "--host" { incr i; set opt(host) [lindex $argv $i] }
+    "--user" { incr i; set opt(user) [lindex $argv $i] }
+    "--pass" { incr i; set opt(pass) [lindex $argv $i] }
+    "--nfs-src" { incr i; set opt(nfs_src) [lindex $argv $i] }
+    "--mount-point" { incr i; set opt(mount_point) [lindex $argv $i] }
+    "--workdir" { incr i; set opt(workdir) [lindex $argv $i] }
+    "--test-cmd" { incr i; set opt(test_cmd) [lindex $argv $i] }
+    "--timeout" { incr i; set opt(timeout) [lindex $argv $i] }
+    "-h" { usage; exit 0 }
+    "--help" { usage; exit 0 }
+    default { puts stderr "未知参数: $a"; usage; exit 2 }
+  }
+  incr i
+}
+
+if {$opt(host) eq "" || $opt(nfs_src) eq "" || $opt(workdir) eq ""} {
+  puts stderr "参数缺失：必须提供 --host / --nfs-src / --workdir"
+  usage
+  exit 2
+}
+
+set timeout $opt(timeout)
+log_user 1
+
+proc send_line {s} {
+  send -- "$s\r"
+}
+
+proc run_cmd_wait_marker {cmd marker timeout_sec} {
+  global timeout
+  set old_timeout $timeout
+  set timeout $timeout_sec
+  send -- "$cmd; echo $marker\r"
+  expect {
+    -re "$marker\\r?\\n" { }
+    timeout { puts stderr "ERROR: 命令超时: $cmd"; exit 11 }
+  }
+  set timeout $old_timeout
+}
+
+spawn telnet $opt(host)
+
+set logged_in 0
+set login_timeout $timeout
+set timeout $login_timeout
+
+expect {
+  -re "(?i)login: *$" {
+    send_line $opt(user)
+    exp_continue
+  }
+  -re "(?i)username: *$" {
+    send_line $opt(user)
+    exp_continue
+  }
+  -re "(?i)password: *$" {
+    send_line $opt(pass)
+    exp_continue
+  }
+  -re {[$#] ?$} {
+    set logged_in 1
+  }
+  timeout {
+    puts stderr "ERROR: 登录超时或未出现 shell 提示符"
+    exit 10
+  }
+}
+
+if {!$logged_in} {
+  puts stderr "ERROR: 登录失败"
+  exit 10
+}
+
+set mp $opt(mount_point)
+set nfs $opt(nfs_src)
+set wd $opt(workdir)
+set test $opt(test_cmd)
+
+run_cmd_wait_marker "mkdir -p $mp" "__MKDIR_DONE__" 30
+run_cmd_wait_marker "grep -qs \" $mp \" /proc/mounts || mount -t nfs -o nolock $nfs $mp" "__MOUNT_DONE__" 60
+run_cmd_wait_marker "cd $wd" "__CD_DONE__" 30
+
+run_cmd_wait_marker "$test" "__TEST_DONE__" $timeout
+
+send -- "md5sum out.1 out.2; echo __MD5_DONE__\r"
+
+set md5_1 ""
+set md5_2 ""
+
+expect {
+  -re {([0-9a-fA-F]{32})[ \t]+out\.1} {
+    set md5_1 $expect_out(1,string)
+  }
+  timeout {
+    puts stderr "ERROR: 未获取到 out.1 的 md5"
+    exit 12
+  }
+}
+
+expect {
+  -re {([0-9a-fA-F]{32})[ \t]+out\.2} {
+    set md5_2 $expect_out(1,string)
+  }
+  timeout {
+    puts stderr "ERROR: 未获取到 out.2 的 md5"
+    exit 13
+  }
+}
+
+expect {
+  -re {__MD5_DONE__} { }
+  timeout {
+    puts stderr "ERROR: md5sum 结束标记超时"
+    exit 14
+  }
+}
+
+puts "MD5_1=$md5_1"
+puts "MD5_2=$md5_2"
+
+send_line "exit"
+expect {
+  eof { }
+  timeout { }
+}
+
+exit 0
